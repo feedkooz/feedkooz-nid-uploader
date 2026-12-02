@@ -1,17 +1,140 @@
-import { createRemoteJWKSet, jwtVerify } from "jose";
+const MAX_FILE_BYTES = 102400; // 100 KB strictly
+const GOOGLE_JWKS_URL = "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com";
+const JWKS_CACHE_TTL_MS = 3600 * 1000;
 
-const GOOGLE_CERTS_URL =
-  "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com";
+let cachedJwks = null;
+let cachedJwksExpiresAt = 0;
 
-const MAX_FILE_BYTES = 102400; // 100 KB
-
-const jwksCache = new Map();
-
-function getJwks(projectId) {
-  if (!jwksCache.has(projectId)) {
-    jwksCache.set(projectId, createRemoteJWKSet(new URL(GOOGLE_CERTS_URL)));
+function base64UrlDecode(str) {
+  const padded = str.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(str.length / 4) * 4, "=");
+  const binary = atob(padded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
   }
-  return jwksCache.get(projectId);
+  return bytes;
+}
+
+function base64UrlToJson(segment) {
+  const bytes = base64UrlDecode(segment);
+  const text = new TextDecoder().decode(bytes);
+  return JSON.parse(text);
+}
+
+async function getGoogleSigningKeys() {
+  const now = Date.now();
+  if (cachedJwks && now < cachedJwksExpiresAt) {
+    return cachedJwks;
+  }
+
+  const res = await fetch(GOOGLE_JWKS_URL, {
+    cf: { cacheTtl: 3600, cacheEverything: true }
+  });
+  if (!res.ok) {
+    throw new Error("JWKS_FETCH_FAILED");
+  }
+  const data = await res.json();
+  if (!Array.isArray(data.keys) || data.keys.length === 0) {
+    throw new Error("JWKS_EMPTY");
+  }
+
+  const map = new Map();
+  for (const jwk of data.keys) {
+    if (jwk.kid) {
+      map.set(jwk.kid, jwk);
+    }
+  }
+  cachedJwks = map;
+  cachedJwksExpiresAt = now + JWKS_CACHE_TTL_MS;
+  return map;
+}
+
+/**
+ * Cryptographically verifies a Firebase ID Token (RS256 signature, iss, aud, sub, exp, iat).
+ */
+async function verifyFirebaseIdToken(idToken, expectedProjectId) {
+  if (!idToken || typeof idToken !== "string") {
+    throw new Error("MISSING_TOKEN");
+  }
+  if (!expectedProjectId || typeof expectedProjectId !== "string") {
+    throw new Error("SERVER_CONFIG_ERROR");
+  }
+
+  const parts = idToken.split(".");
+  if (parts.length !== 3) {
+    throw new Error("MALFORMED_JWT");
+  }
+
+  const [headerB64, payloadB64, signatureB64] = parts;
+  const header = base64UrlToJson(headerB64);
+  const payload = base64UrlToJson(payloadB64);
+
+  if (header.alg !== "RS256" || !header.kid) {
+    throw new Error("INVALID_JWT_HEADER");
+  }
+
+  const keysMap = await getGoogleSigningKeys();
+  const jwk = keysMap.get(header.kid);
+  if (!jwk) {
+    // Force refresh once in case Google rotated keys
+    cachedJwksExpiresAt = 0;
+    const refreshed = await getGoogleSigningKeys();
+    const retryJwk = refreshed.get(header.kid);
+    if (!retryJwk) {
+      throw new Error("UNKNOWN_KID");
+    }
+    return await verifySignatureAndClaims(headerB64, payloadB64, signatureB64, payload, retryJwk, expectedProjectId);
+  }
+
+  return await verifySignatureAndClaims(headerB64, payloadB64, signatureB64, payload, jwk, expectedProjectId);
+}
+
+async function verifySignatureAndClaims(headerB64, payloadB64, signatureB64, payload, jwk, expectedProjectId) {
+  const cryptoKey = await crypto.subtle.importKey(
+    "jwk",
+    jwk,
+    { name: "RSASSA-PKCS1-v1_5", hash: { name: "SHA-256" } },
+    false,
+    ["verify"]
+  );
+
+  const signingInput = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
+  const signatureBytes = base64UrlDecode(signatureB64);
+
+  const isValidSig = await crypto.subtle.verify(
+    "RSASSA-PKCS1-v1_5",
+    cryptoKey,
+    signatureBytes,
+    signingInput
+  );
+
+  if (!isValidSig) {
+    throw new Error("INVALID_SIGNATURE");
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const expectedIssuer = `https://securetoken.google.com/${expectedProjectId}`;
+
+  if (payload.iss !== expectedIssuer) {
+    throw new Error("INVALID_ISSUER");
+  }
+  if (payload.aud !== expectedProjectId) {
+    throw new Error("INVALID_AUDIENCE");
+  }
+  if (typeof payload.exp !== "number" || payload.exp <= nowSec) {
+    throw new Error("TOKEN_EXPIRED");
+  }
+  if (typeof payload.iat !== "number" || payload.iat > nowSec + 60) {
+    throw new Error("INVALID_IAT");
+  }
+  if (typeof payload.sub !== "string" || payload.sub.trim().length === 0) {
+    throw new Error("MISSING_SUBJECT");
+  }
+  if (payload.firebase?.sign_in_provider === "anonymous") {
+    throw new Error("ANONYMOUS_NOT_ALLOWED");
+  }
+
+  return payload.sub.trim();
 }
 
 function getCorsHeaders(request, env) {
@@ -21,22 +144,19 @@ function getCorsHeaders(request, env) {
     .map((s) => s.trim())
     .filter(Boolean);
 
-  const isAllowed = allowedList.includes(origin);
-  const headers = {
-    "Vary": "Origin",
-    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Authorization, Content-Type",
-    "Access-Control-Max-Age": "86400"
-  };
-
-  if (isAllowed) {
-    headers["Access-Control-Allow-Origin"] = origin;
+  if (origin && allowedList.includes(origin)) {
+    return {
+      "Access-Control-Allow-Origin": origin,
+      "Access-Control-Allow-Methods": "POST, OPTIONS",
+      "Access-Control-Allow-Headers": "Authorization, Content-Type",
+      "Access-Control-Max-Age": "86400",
+      "Vary": "Origin"
+    };
   }
-
-  return headers;
+  return null;
 }
 
-function jsonResponse(body, status, corsHeaders) {
+function jsonResponse(body, status, corsHeaders = {}) {
   return new Response(JSON.stringify(body), {
     status,
     headers: {
@@ -47,84 +167,60 @@ function jsonResponse(body, status, corsHeaders) {
   });
 }
 
-async function verifyFirebaseIdToken(authHeader, projectId) {
-  if (!authHeader || !authHeader.startsWith("Bearer ")) {
-    throw new Error("Missing or malformed Authorization header.");
+/**
+ * Validates JPEG magic bytes (FF D8 FF), non-empty content, and <= 102400 bytes.
+ */
+async function validateJpegFile(file) {
+  if (!file || typeof file !== "object" || typeof file.arrayBuffer !== "function") {
+    throw new Error("MISSING_FILE");
+  }
+  if (file.type !== "image/jpeg") {
+    throw new Error("INVALID_MIME");
+  }
+  if (file.size <= 0 || file.size > MAX_FILE_BYTES) {
+    throw new Error("INVALID_SIZE");
   }
 
-  const token = authHeader.slice(7).trim();
-  if (!token) {
-    throw new Error("Empty bearer token.");
+  const buffer = await file.arrayBuffer();
+  if (buffer.byteLength <= 0 || buffer.byteLength > MAX_FILE_BYTES) {
+    throw new Error("INVALID_SIZE");
   }
 
-  if (!projectId) {
-    throw new Error("Firebase project ID is not configured.");
+  const bytes = new Uint8Array(buffer);
+  // JPEG SOI marker: FF D8 FF
+  if (bytes.length < 4 || bytes[0] !== 0xFF || bytes[1] !== 0xD8 || bytes[2] !== 0xFF) {
+    throw new Error("INVALID_JPEG_SIGNATURE");
   }
 
-  const JWKS = getJwks(projectId);
-  const issuer = `https://securetoken.google.com/${projectId}`;
-
-  const { payload } = await jwtVerify(token, JWKS, {
-    audience: projectId,
-    issuer
-  });
-
-  const uid = typeof payload.sub === "string" ? payload.sub.trim() : "";
-  if (!uid || uid.length > 128) {
-    throw new Error("Invalid subject UID in token.");
-  }
-
-  const nowSec = Math.floor(Date.now() / 1000);
-  if (typeof payload.auth_time !== "number" || payload.auth_time > nowSec + 60) {
-    throw new Error("Invalid auth_time claim.");
-  }
-
-  return { uid, payload };
+  return bytes;
 }
 
-function hasValidJpegSignature(bytes) {
-  if (!(bytes instanceof Uint8Array) || bytes.length < 4) {
-    return false;
-  }
-  const startsWithJpeg = bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
-  const endsWithEoi = bytes[bytes.length - 2] === 0xff && bytes[bytes.length - 1] === 0xd9;
-  return startsWithJpeg && endsWithEoi;
+/**
+ * Sanitizes filename, strips path traversal and unsafe chars, enforces .jpg,
+ * and prefixes with server-side millisecond timestamp.
+ */
+function buildServerFilename(originalName, timestampMs) {
+  const raw = String(originalName || "document.jpg");
+  const leafName = raw.split(/[\\/]/).pop() || "document";
+  const withoutExt = leafName.replace(/\.[^/.]+$/, "");
+  const safeBase = withoutExt
+    .replace(/[^a-zA-Z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48);
+
+  const finalBase = safeBase || "document";
+  return `${timestampMs}-${finalBase}.jpg`;
 }
 
-function sanitizeBaseFilename(originalName, fallbackBase) {
-  let base = String(originalName || fallbackBase || "document");
-  base = base.replace(/\\/g, "/").split("/").pop() || fallbackBase;
-  base = base.replace(/\.[^.]+$/, "");
-  base = base.replace(/[^a-zA-Z0-9_-]/g, "_").replace(/_+/g, "_").replace(/^[_-]+|[_-]+$/g, "");
-  if (!base) {
-    base = fallbackBase;
-  }
-  return `${base.slice(0, 48)}.jpg`;
+async function hasExistingIdentityObjects(bucket, uid) {
+  const prefix = `IDENTITY/${uid}/`;
+  const listed = await bucket.list({ prefix, limit: 10 });
+  const objects = listed.objects || [];
+  return objects.some((obj) => !obj.key.endsWith("/.lock"));
 }
 
-async function generateUniqueR2Key(bucket, sanitizedFilename) {
-  const timestamp = Date.now();
-  let candidate = `IDENTITY/${timestamp}-${sanitizedFilename}`;
-  const existing = await bucket.head(candidate);
-  if (!existing) {
-    return candidate;
-  }
-
-  for (let attempt = 1; attempt <= 10; attempt++) {
-    const randSuffix = crypto.randomUUID().slice(0, 8);
-    const retryKey = `IDENTITY/${timestamp}-${randSuffix}-${sanitizedFilename}`;
-    const collision = await bucket.head(retryKey);
-    if (!collision) {
-      return retryKey;
-    }
-  }
-
-  throw new Error("Unable to allocate unique object key.");
-}
-
-async function cleanupUploadedObjects(bucket, keys) {
+async function cleanupKeys(bucket, keys) {
   for (const key of keys) {
-    if (!key) continue;
     try {
       await bucket.delete(key);
     } catch {
@@ -133,373 +229,149 @@ async function cleanupUploadedObjects(bucket, keys) {
   }
 }
 
-// Firestore থেকে একটা ডকুমেন্ট আনা
-async function getFirestoreDoc(env, idToken, collection, docId) {
-  const projectId = env.FIREBASE_PROJECT_ID;
-  const docUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/(default)/documents/${collection}/${encodeURIComponent(docId)}`;
-  const res = await fetch(docUrl, {
-    method: "GET",
-    headers: { Authorization: `Bearer ${idToken}` }
-  });
-  if (res.status === 404) return null;
-  if (!res.ok) return null;
-  const json = await res.json();
-  return json.fields || {};
-}
-
-// Admin / Owner কিনা চেক - users কালেকশন থেকে
-async function isAdminOrOwner(env, idToken, uid) {
-  const fields = await getFirestoreDoc(env, idToken, "users", uid);
-  if (!fields) return false;
-  const role = fields.role?.stringValue || "";
-  return role === "admin" || role === "owner";
-}
-
-async function checkEligibilityAndReserve(env, uid, idToken, frontKey, backKey) {
-  const projectId = env.FIREBASE_PROJECT_ID;
-  const docUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
-    projectId
-  )}/databases/(default)/documents/informations/${encodeURIComponent(uid)}`;
-
-  const getRes = await fetch(docUrl, {
-    method: "GET",
-    headers: {
-      Authorization: `Bearer ${idToken}`
-    }
-  });
-
-  if (getRes.status === 404) {
-    const createRes = await fetch(
-      `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
-        projectId
-      )}/databases/(default)/documents/informations?documentId=${encodeURIComponent(uid)}`,
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${idToken}`,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({
-          fields: {
-            nidUploadInProgress: { booleanValue: true },
-            nidReservedFront: { stringValue: frontKey },
-            nidReservedBack: { stringValue: backKey }
-          }
-        })
-      }
-    );
-
-    if (createRes.status === 409) {
-      return { eligible: false, reason: "A submission is already in progress or completed." };
-    }
-
-    if (!createRes.ok) {
-      throw new Error(`Failed to reserve submission state (${createRes.status}).`);
-    }
-
-    return { eligible: true, existed: false };
-  }
-
-  if (!getRes.ok) {
-    throw new Error(`Unable to verify submission eligibility (${getRes.status}).`);
-  }
-
-  const docJson = await getRes.json();
-  const fields = docJson.fields || {};
-
-  if (fields.nidFront?.stringValue || fields.nidBack?.stringValue) {
-    return { eligible: false, reason: "Identity documents have already been submitted." };
-  }
-
-  if (fields.nidUploadInProgress?.booleanValue === true) {
-    return { eligible: false, reason: "An identity document upload is already in progress." };
-  }
-
-  const patchRes = await fetch(
-    `${docUrl}?updateMask.fieldPaths=nidUploadInProgress&updateMask.fieldPaths=nidReservedFront&updateMask.fieldPaths=nidReservedBack`,
-    {
-      method: "PATCH",
-      headers: {
-        Authorization: `Bearer ${idToken}`,
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        fields: {
-          nidUploadInProgress: { booleanValue: true },
-          nidReservedFront: { stringValue: frontKey },
-          nidReservedBack: { stringValue: backKey }
-        }
-      })
-    }
-  );
-
-  if (!patchRes.ok) {
-    throw new Error(`Failed to lock submission state (${patchRes.status}).`);
-  }
-
-  return { eligible: true, existed: true };
-}
-
-async function finalizeOrReleaseReservation(env, uid, idToken, success, frontKey, backKey) {
-  const projectId = env.FIREBASE_PROJECT_ID;
-  const docUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
-    projectId
-  )}/databases/(default)/documents/informations/${encodeURIComponent(uid)}`;
-
-  if (success) {
-    await fetch(
-      `${docUrl}?updateMask.fieldPaths=nidFront&updateMask.fieldPaths=nidBack&updateMask.fieldPaths=nidUploadInProgress`,
-      {
-        method: "PATCH",
-        headers: {
-          Authorization: `Bearer ${idToken}`,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({
-          fields: {
-            nidFront: { stringValue: frontKey },
-            nidBack: { stringValue: backKey },
-            nidUploadInProgress: { booleanValue: false }
-          }
-        })
-      }
-    );
-  } else {
-    await fetch(`${docUrl}?updateMask.fieldPaths=nidUploadInProgress`, {
-      method: "PATCH",
-      headers: {
-        Authorization: `Bearer ${idToken}`,
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        fields: {
-          nidUploadInProgress: { booleanValue: false }
-        }
-      })
-    });
-  }
-}
-
-// ============ VIEW HANDLER ============
-async function handleView(request, env, corsHeaders) {
-  const url = new URL(request.url);
-  const key = url.searchParams.get("key") || "";
-  const targetUid = url.searchParams.get("uid") || "";
-
-  if (!key.startsWith("IDENTITY/") || key.includes("..")) {
-    return jsonResponse({ success: false, error: "Invalid key." }, 400, corsHeaders);
-  }
-
-  let authResult;
-  try {
-    authResult = await verifyFirebaseIdToken(request.headers.get("Authorization"), env.FIREBASE_PROJECT_ID);
-  } catch {
-    return jsonResponse({ success: false, error: "Unauthorized." }, 401, corsHeaders);
-  }
-
-  const requesterUid = authResult.uid;
-  const bearerToken = request.headers.get("Authorization").slice(7).trim();
-  const ownerUid = targetUid || requesterUid;
-
-  // অন্যেরটা দেখতে চাইলে Admin/Owner হইতে হইবো
-  if (ownerUid !== requesterUid) {
-    const allowed = await isAdminOrOwner(env, bearerToken, requesterUid);
-    if (!allowed) {
-      return jsonResponse({ success: false, error: "Forbidden." }, 403, corsHeaders);
-    }
-  }
-
-  // informations থেকে চেক - এই key টা আসলেই এই ইউজারের কিনা
-  const fields = await getFirestoreDoc(env, bearerToken, "informations", ownerUid);
-  if (!fields) {
-    return jsonResponse({ success: false, error: "Not found." }, 404, corsHeaders);
-  }
-
-  const front = fields.nidFront?.stringValue || "";
-  const back = fields.nidBack?.stringValue || "";
-  const reservedFront = fields.nidReservedFront?.stringValue || "";
-  const reservedBack = fields.nidReservedBack?.stringValue || "";
-
-  if (key !== front && key !== back && key !== reservedFront && key !== reservedBack) {
-    return jsonResponse({ success: false, error: "Forbidden." }, 403, corsHeaders);
-  }
-
-  const object = await env.IDENTITY_BUCKET.get(key);
-  if (!object) {
-    return jsonResponse({ success: false, error: "File not found." }, 404, corsHeaders);
-  }
-
-  return new Response(object.body, {
-    headers: {
-      "Content-Type": "image/jpeg",
-      "Cache-Control": "private, no-store",
-      ...corsHeaders
-    }
-  });
-}
-
 export default {
   async fetch(request, env) {
     const corsHeaders = getCorsHeaders(request, env);
 
     if (request.method === "OPTIONS") {
+      if (!corsHeaders) {
+        return new Response(null, { status: 403 });
+      }
       return new Response(null, { status: 204, headers: corsHeaders });
     }
 
-    const url = new URL(request.url);
-
-    // ---- VIEW ----
-    if (request.method === "GET" && url.pathname === "/view") {
-      if (!env.IDENTITY_BUCKET) {
-        return jsonResponse({ success: false, error: "Storage binding unavailable." }, 500, corsHeaders);
-      }
-      return handleView(request, env, corsHeaders);
+    if (!corsHeaders) {
+      return jsonResponse({ success: false, error: "Origin not allowed." }, 403);
     }
 
-    // ---- UPLOAD ----
+    const url = new URL(request.url);
     if (request.method !== "POST" || url.pathname !== "/upload") {
-      return jsonResponse({ success: false, error: "Not found." }, 404, corsHeaders);
+      return jsonResponse({ success: false, error: "Endpoint not found." }, 404, corsHeaders);
     }
 
     if (!env.IDENTITY_BUCKET) {
       return jsonResponse({ success: false, error: "Storage binding unavailable." }, 500, corsHeaders);
     }
 
-    let authResult;
-    try {
-      authResult = await verifyFirebaseIdToken(request.headers.get("Authorization"), env.FIREBASE_PROJECT_ID);
-    } catch (err) {
-      return jsonResponse({ success: false, error: "Unauthorized: Invalid or expired token." }, 401, corsHeaders);
+    // 1. Authenticate user via Firebase ID token
+    const authHeader = request.headers.get("Authorization") || "";
+    const match = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!match) {
+      return jsonResponse({ success: false, error: "Authentication required." }, 401, corsHeaders);
     }
 
-    const authenticatedUid = authResult.uid;
-    const bearerToken = request.headers.get("Authorization").slice(7).trim();
+    let uid;
+    try {
+      uid = await verifyFirebaseIdToken(match[1].trim(), env.FIREBASE_PROJECT_ID);
+    } catch (authErr) {
+      return jsonResponse({ success: false, error: "Invalid or expired authentication token." }, 401, corsHeaders);
+    }
 
+    // 2. Parse and validate multipart form data with strictly two images
     let formData;
     try {
       formData = await request.formData();
     } catch {
-      return jsonResponse({ success: false, error: "Invalid multipart form data." }, 400, corsHeaders);
+      return jsonResponse({ success: false, error: "Invalid multipart request." }, 400, corsHeaders);
     }
 
-    const fileEntries = [];
-    for (const [key, value] of formData.entries()) {
-      if (value && typeof value === "object" && typeof value.arrayBuffer === "function") {
-        fileEntries.push({ fieldName: key, file: value });
-      }
+    const frontFile = formData.get("front");
+    const backFile = formData.get("back");
+    const allEntries = Array.from(formData.entries());
+    const fileEntries = allEntries.filter(([, val]) => val && typeof val === "object" && typeof val.arrayBuffer === "function");
+
+    if (fileEntries.length !== 2 || !frontFile || !backFile) {
+      return jsonResponse({ success: false, error: "Exactly two images (front and back) are required." }, 400, corsHeaders);
     }
 
-    if (fileEntries.length !== 2) {
-      return jsonResponse(
-        { success: false, error: "Exactly two images (front and back) must be submitted." },
-        400,
-        corsHeaders
-      );
-    }
-
-    const frontEntry = fileEntries.find((e) => e.fieldName === "front");
-    const backEntry = fileEntries.find((e) => e.fieldName === "back");
-
-    if (!frontEntry || !backEntry) {
-      return jsonResponse(
-        { success: false, error: "Both 'front' and 'back' image fields are required." },
-        400,
-        corsHeaders
-      );
-    }
-
-    const validatedFiles = [];
-    for (const entry of [
-      { ...frontEntry, fallback: "front" },
-      { ...backEntry, fallback: "back" }
-    ]) {
-      const f = entry.file;
-      if (f.type !== "image/jpeg") {
-        return jsonResponse(
-          { success: false, error: `Invalid MIME type for ${entry.fieldName}. Only image/jpeg is allowed.` },
-          400,
-          corsHeaders
-        );
-      }
-
-      if (f.size <= 0 || f.size > MAX_FILE_BYTES) {
-        return jsonResponse(
-          { success: false, error: `File size for ${entry.fieldName} must be between 1 byte and 102400 bytes.` },
-          400,
-          corsHeaders
-        );
-      }
-
-      const buffer = await f.arrayBuffer();
-      const bytes = new Uint8Array(buffer);
-
-      if (bytes.byteLength > MAX_FILE_BYTES || !hasValidJpegSignature(bytes)) {
-        return jsonResponse(
-          { success: false, error: `Invalid JPEG data for ${entry.fieldName}.` },
-          400,
-          corsHeaders
-        );
-      }
-
-      const safeFilename = sanitizeBaseFilename(f.name, entry.fallback);
-      validatedFiles.push({
-        fieldName: entry.fieldName,
-        bytes,
-        safeFilename
-      });
-    }
-
-    let frontKey = "";
-    let backKey = "";
-    const uploadedKeys = [];
-
+    let frontBytes;
+    let backBytes;
     try {
-      frontKey = await generateUniqueR2Key(env.IDENTITY_BUCKET, validatedFiles[0].safeFilename);
-      backKey = await generateUniqueR2Key(env.IDENTITY_BUCKET, validatedFiles[1].safeFilename);
+      frontBytes = await validateJpegFile(frontFile);
+      backBytes = await validateJpegFile(backFile);
+    } catch (valErr) {
+      const codeMap = {
+        INVALID_MIME: "Both files must be JPEG images.",
+        INVALID_SIZE: "Each JPEG image must be between 1 byte and 102400 bytes.",
+        INVALID_JPEG_SIGNATURE: "One or both files do not contain a valid JPEG signature."
+      };
+      return jsonResponse(
+        { success: false, error: codeMap[valErr.message] || "Image validation failed." },
+        400,
+        corsHeaders
+      );
+    }
 
-      const eligibility = await checkEligibilityAndReserve(env, authenticatedUid, bearerToken, frontKey, backKey);
-      if (!eligibility.eligible) {
-        return jsonResponse({ success: false, error: eligibility.reason }, 409, corsHeaders);
+    // 3. Atomic reservation & duplicate submission protection in R2
+    const lockKey = `IDENTITY/${uid}/.lock`;
+    const reserved = await env.IDENTITY_BUCKET.put(
+      lockKey,
+      JSON.stringify({ reservedAt: Date.now() }),
+      { onlyIf: { etagDoesNotMatch: "*" } }
+    );
+
+    if (!reserved) {
+      return jsonResponse(
+        { success: false, error: "A submission is already in progress or has already been completed." },
+        409,
+        corsHeaders
+      );
+    }
+
+    const uploadedKeys = [];
+    try {
+      const alreadyExists = await hasExistingIdentityObjects(env.IDENTITY_BUCKET, uid);
+      if (alreadyExists) {
+        await cleanupKeys(env.IDENTITY_BUCKET, [lockKey]);
+        return jsonResponse(
+          { success: false, error: "Identity documents have already been submitted for this account." },
+          409,
+          corsHeaders
+        );
       }
 
-      await env.IDENTITY_BUCKET.put(frontKey, validatedFiles[0].bytes, {
+      const nowMs = Date.now();
+      const frontFilename = buildServerFilename(frontFile.name, nowMs);
+      const backFilename = buildServerFilename(backFile.name, nowMs + 1);
+
+      const frontKey = `IDENTITY/${uid}/${frontFilename}`;
+      const backKey = `IDENTITY/${uid}/${backFilename}`;
+
+      const frontPut = await env.IDENTITY_BUCKET.put(frontKey, frontBytes, {
         httpMetadata: { contentType: "image/jpeg" },
-        customMetadata: {
-          uid: authenticatedUid,
-          side: "front"
-        }
+        onlyIf: { etagDoesNotMatch: "*" }
       });
+      if (!frontPut) {
+        throw new Error("FRONT_EXISTS");
+      }
       uploadedKeys.push(frontKey);
 
-      await env.IDENTITY_BUCKET.put(backKey, validatedFiles[1].bytes, {
+      const backPut = await env.IDENTITY_BUCKET.put(backKey, backBytes, {
         httpMetadata: { contentType: "image/jpeg" },
-        customMetadata: {
-          uid: authenticatedUid,
-          side: "back"
-        }
+        onlyIf: { etagDoesNotMatch: "*" }
       });
+      if (!backPut) {
+        throw new Error("BACK_EXISTS");
+      }
       uploadedKeys.push(backKey);
 
-      await finalizeOrReleaseReservation(env, authenticatedUid, bearerToken, true, frontKey, backKey);
+      // Release temporary lock object once both objects are safely stored
+      await cleanupKeys(env.IDENTITY_BUCKET, [lockKey]);
 
       return jsonResponse(
-        {
-          success: true,
-          front: { key: frontKey },
-          back: { key: backKey }
-        },
-        200,
-        corsHeaders
-      );
-    } catch (err) {
-      await cleanupUploadedObjects(env.IDENTITY_BUCKET, uploadedKeys);
-      try {
-        await finalizeOrReleaseReservation(env, authenticatedUid, bearerToken, false, frontKey, backKey);
-      } catch {
-        // Ignore cleanup release error
-      }
+  {
+    success: true,
+    nidFront: frontKey,  
+    nidBack: backKey
+  },
+  200,
+  corsHeaders
+);
+    } catch (uploadErr) {
+      // Clean up partial uploads and lock so recovery is possible without duplicate submissions
+      await cleanupKeys(env.IDENTITY_BUCKET, [...uploadedKeys, lockKey]);
       return jsonResponse(
-        { success: false, error: err.message || "Identity document upload failed." },
+        { success: false, error: "Failed to store identity documents securely. Please try again." },
         500,
         corsHeaders
       );
