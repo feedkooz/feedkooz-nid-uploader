@@ -24,7 +24,7 @@ function getCorsHeaders(request, env) {
   const isAllowed = allowedList.includes(origin);
   const headers = {
     "Vary": "Origin",
-    "Access-Control-Allow-Methods": "POST, OPTIONS",
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
     "Access-Control-Allow-Headers": "Authorization, Content-Type",
     "Access-Control-Max-Age": "86400"
   };
@@ -86,7 +86,6 @@ function hasValidJpegSignature(bytes) {
   if (!(bytes instanceof Uint8Array) || bytes.length < 4) {
     return false;
   }
-  // JPEG SOI (FF D8 FF) and EOI (FF D9) markers
   const startsWithJpeg = bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
   const endsWithEoi = bytes[bytes.length - 2] === 0xff && bytes[bytes.length - 1] === 0xd9;
   return startsWithJpeg && endsWithEoi;
@@ -94,11 +93,8 @@ function hasValidJpegSignature(bytes) {
 
 function sanitizeBaseFilename(originalName, fallbackBase) {
   let base = String(originalName || fallbackBase || "document");
-  // Strip any path segments or traversal attempts
   base = base.replace(/\\/g, "/").split("/").pop() || fallbackBase;
-  // Remove extension if present
   base = base.replace(/\.[^.]+$/, "");
-  // Keep only safe alphanumeric, dash, and underscore characters
   base = base.replace(/[^a-zA-Z0-9_-]/g, "_").replace(/_+/g, "_").replace(/^[_-]+|[_-]+$/g, "");
   if (!base) {
     base = fallbackBase;
@@ -137,8 +133,29 @@ async function cleanupUploadedObjects(bucket, keys) {
   }
 }
 
+// Firestore থেকে একটা ডকুমেন্ট আনা
+async function getFirestoreDoc(env, idToken, collection, docId) {
+  const projectId = env.FIREBASE_PROJECT_ID;
+  const docUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/(default)/documents/${collection}/${encodeURIComponent(docId)}`;
+  const res = await fetch(docUrl, {
+    method: "GET",
+    headers: { Authorization: `Bearer ${idToken}` }
+  });
+  if (res.status === 404) return null;
+  if (!res.ok) return null;
+  const json = await res.json();
+  return json.fields || {};
+}
+
+// Admin / Owner কিনা চেক - users কালেকশন থেকে
+async function isAdminOrOwner(env, idToken, uid) {
+  const fields = await getFirestoreDoc(env, idToken, "users", uid);
+  if (!fields) return false;
+  const role = fields.role?.stringValue || "";
+  return role === "admin" || role === "owner";
+}
+
 async function checkEligibilityAndReserve(env, uid, idToken, frontKey, backKey) {
-  // Server-controlled submission state & atomic reservation check via Firestore REST API using verified user ID token
   const projectId = env.FIREBASE_PROJECT_ID;
   const docUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
     projectId
@@ -152,7 +169,6 @@ async function checkEligibilityAndReserve(env, uid, idToken, frontKey, backKey) 
   });
 
   if (getRes.status === 404) {
-    // Atomically create reservation document only if it does not exist
     const createRes = await fetch(
       `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
         projectId
@@ -199,7 +215,6 @@ async function checkEligibilityAndReserve(env, uid, idToken, frontKey, backKey) 
     return { eligible: false, reason: "An identity document upload is already in progress." };
   }
 
-  // Patch reservation flag if document exists without submission or active upload
   const patchRes = await fetch(
     `${docUrl}?updateMask.fieldPaths=nidUploadInProgress&updateMask.fieldPaths=nidReservedFront&updateMask.fieldPaths=nidReservedBack`,
     {
@@ -265,6 +280,64 @@ async function finalizeOrReleaseReservation(env, uid, idToken, success, frontKey
   }
 }
 
+// ============ VIEW HANDLER ============
+async function handleView(request, env, corsHeaders) {
+  const url = new URL(request.url);
+  const key = url.searchParams.get("key") || "";
+  const targetUid = url.searchParams.get("uid") || "";
+
+  if (!key.startsWith("IDENTITY/") || key.includes("..")) {
+    return jsonResponse({ success: false, error: "Invalid key." }, 400, corsHeaders);
+  }
+
+  let authResult;
+  try {
+    authResult = await verifyFirebaseIdToken(request.headers.get("Authorization"), env.FIREBASE_PROJECT_ID);
+  } catch {
+    return jsonResponse({ success: false, error: "Unauthorized." }, 401, corsHeaders);
+  }
+
+  const requesterUid = authResult.uid;
+  const bearerToken = request.headers.get("Authorization").slice(7).trim();
+  const ownerUid = targetUid || requesterUid;
+
+  // অন্যেরটা দেখতে চাইলে Admin/Owner হইতে হইবো
+  if (ownerUid !== requesterUid) {
+    const allowed = await isAdminOrOwner(env, bearerToken, requesterUid);
+    if (!allowed) {
+      return jsonResponse({ success: false, error: "Forbidden." }, 403, corsHeaders);
+    }
+  }
+
+  // informations থেকে চেক - এই key টা আসলেই এই ইউজারের কিনা
+  const fields = await getFirestoreDoc(env, bearerToken, "informations", ownerUid);
+  if (!fields) {
+    return jsonResponse({ success: false, error: "Not found." }, 404, corsHeaders);
+  }
+
+  const front = fields.nidFront?.stringValue || "";
+  const back = fields.nidBack?.stringValue || "";
+  const reservedFront = fields.nidReservedFront?.stringValue || "";
+  const reservedBack = fields.nidReservedBack?.stringValue || "";
+
+  if (key !== front && key !== back && key !== reservedFront && key !== reservedBack) {
+    return jsonResponse({ success: false, error: "Forbidden." }, 403, corsHeaders);
+  }
+
+  const object = await env.IDENTITY_BUCKET.get(key);
+  if (!object) {
+    return jsonResponse({ success: false, error: "File not found." }, 404, corsHeaders);
+  }
+
+  return new Response(object.body, {
+    headers: {
+      "Content-Type": "image/jpeg",
+      "Cache-Control": "private, no-store",
+      ...corsHeaders
+    }
+  });
+}
+
 export default {
   async fetch(request, env) {
     const corsHeaders = getCorsHeaders(request, env);
@@ -274,6 +347,16 @@ export default {
     }
 
     const url = new URL(request.url);
+
+    // ---- VIEW ----
+    if (request.method === "GET" && url.pathname === "/view") {
+      if (!env.IDENTITY_BUCKET) {
+        return jsonResponse({ success: false, error: "Storage binding unavailable." }, 500, corsHeaders);
+      }
+      return handleView(request, env, corsHeaders);
+    }
+
+    // ---- UPLOAD ----
     if (request.method !== "POST" || url.pathname !== "/upload") {
       return jsonResponse({ success: false, error: "Not found." }, 404, corsHeaders);
     }
@@ -299,7 +382,6 @@ export default {
       return jsonResponse({ success: false, error: "Invalid multipart form data." }, 400, corsHeaders);
     }
 
-    // Count uploaded file parts and reject more than two images
     const fileEntries = [];
     for (const [key, value] of formData.entries()) {
       if (value && typeof value === "object" && typeof value.arrayBuffer === "function") {
